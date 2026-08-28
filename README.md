@@ -102,43 +102,6 @@ POST /api/ai_ops
 - `GET /milvus/health` - Milvus 健康检查
 
 
-## ⚙️ 核心配置
-
-### application.yml
-
-```yaml
-server:
-  port: 9900
-
-# Milvus 向量数据库
-milvus:
-  host: localhost
-  port: 19530
-
-# 阿里云 DashScope
-spring:
-  ai:
-    dashscope:
-      api-key: "${DASHSCOPE_API_KEY}" // 环境变量
-
-# RAG 配置
-rag:
-  top-k: 3
-  model: "qwen3-max"
-
-# 文档分片
-document:
-  chunk:
-    max-size: 800
-    overlap: 100
-```
-
-### 环境变量
-
-```bash
-export DASHSCOPE_API_KEY=your-api-key
-```
-
 
 ## 🚀 快速开始
 
@@ -164,28 +127,5 @@ mvn spring-boot:run
 方法二：一键启动
 ```bash
 make init  # 会自动启动向量数据库并上传运维文档到向量库
-```
-
-
-### 3. 使用示例
-
-**Web 界面**
-```
-http://localhost:9900
-```
-
-**命令行**
-```bash
-# 上传文档
-curl -X POST http://localhost:9900/api/upload \
-  -F "file=@document.txt"
-
-# 智能问答
-curl -X POST http://localhost:9900/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{"Id":"test","Question":"什么是向量数据库？"}'
-
-# 健康检查
-curl http://localhost:9900/milvus/health
 ```
 
