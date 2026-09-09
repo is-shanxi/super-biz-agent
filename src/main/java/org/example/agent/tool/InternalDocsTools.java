@@ -1,13 +1,13 @@
 package org.example.agent.tool;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.example.service.RankedDocumentRetriever;
 import org.example.service.VectorSearchService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
@@ -18,26 +18,24 @@ import java.util.List;
  */
 @Component
 public class InternalDocsTools {
-    
+
     private static final Logger logger = LoggerFactory.getLogger(InternalDocsTools.class);
-    
+
     /** 工具名常量，用于动态构建提示词 */
     public static final String TOOL_QUERY_INTERNAL_DOCS = "queryInternalDocs";
-    
-    private final VectorSearchService vectorSearchService;
-    
-    @Value("${rag.top-k:3}")
-    private int topK = 3; // 默认值
-    
+
+    /** 召回 + 重排检索器（内部向量召回 rag.rerank.candidates 条，重排后取 rag.top-k 条） */
+    private final RankedDocumentRetriever retriever;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
-    
+
     /**
      * 构造函数注入依赖
-     * Spring 会自动注入 VectorSearchService
+     * Spring 会自动注入 RankedDocumentRetriever
      */
     @Autowired
-    public InternalDocsTools(VectorSearchService vectorSearchService) {
-        this.vectorSearchService = vectorSearchService;
+    public InternalDocsTools(RankedDocumentRetriever retriever) {
+        this.retriever = retriever;
     }
     
     /**
@@ -56,9 +54,8 @@ public class InternalDocsTools {
         
 
         try {
-            // 使用向量搜索服务检索相关文档
-            List<VectorSearchService.SearchResult> searchResults = 
-                    vectorSearchService.searchSimilarDocuments(query, topK);
+            // 使用召回 + 重排检索器获取相关文档（结果已是最终 top-k）
+            List<VectorSearchService.SearchResult> searchResults = retriever.search(query);
             
             if (searchResults.isEmpty()) {
                 return "{\"status\": \"no_results\", \"message\": \"No relevant documents found in the knowledge base.\"}";

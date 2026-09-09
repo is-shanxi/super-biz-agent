@@ -64,8 +64,15 @@ document:
 
 # RAG 配置
 rag:
-  top-k: 3  # 检索返回的最相似文档数量
+  top-k: 3  # 检索最终交付给模型的文档数量（重排后再截断）
   model: "qwen3-max"  # 大语言模型名称
+  # 召回后重排（Rerank）配置：先向量召回 rerank.candidates 条，再用 cross-encoder 重排后截断取 rag.top-k 条
+  rerank:
+    enabled: true  # false = 回到纯向量检索（A/B、回归对比用）
+    candidates: 10  # 初召回条数（向量召回这么多再交重排）
+    model: gte-rerank-v2  # DashScope 文本重排模型（基础版 gte-rerank 已下线，勿用）
+    timeout: 10000  # 单次重排 HTTP 超时（毫秒）
+    include-source-prefix: false  # 是否在重排文本前加 [来源文件名] 前缀（默认关闭，保持与索引文本一致）
 
 # Prometheus 配置
 prometheus:
