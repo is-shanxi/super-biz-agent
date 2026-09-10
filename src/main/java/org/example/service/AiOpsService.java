@@ -1,10 +1,18 @@
 package org.example.service;
 
 import org.springframework.ai.chat.model.ChatModel;
+import com.alibaba.cloud.ai.graph.CompileConfig;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
 import com.alibaba.cloud.ai.graph.agent.flow.agent.SupervisorAgent;
+import com.alibaba.cloud.ai.graph.agent.hook.Hook;
+import com.alibaba.cloud.ai.graph.agent.hook.modelcalllimit.ModelCallLimitExceededException;
+import com.alibaba.cloud.ai.graph.agent.hook.modelcalllimit.ModelCallLimitHook;
+import com.alibaba.cloud.ai.graph.agent.hook.toolcalllimit.ToolCallLimitExceededException;
+import com.alibaba.cloud.ai.graph.agent.hook.toolcalllimit.ToolCallLimitHook;
 import com.alibaba.cloud.ai.graph.exception.GraphRunnerException;
+import org.example.agent.GraphStepCounter;
+import org.example.agent.GuardrailUsageHook;
 import org.example.agent.tool.DateTimeTools;
 import org.example.agent.tool.InternalDocsTools;
 import org.example.agent.tool.QueryLogsTools;
@@ -14,6 +22,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -40,6 +49,18 @@ public class AiOpsService {
     @Autowired(required = false)  // Mock 模式下才注册
     private QueryLogsTools queryLogsTools;
 
+    /** 单个子 Agent 单次运行的模型调用上限；超出即终止并上报。 */
+    @Value("${aiops.guardrail.model-call-limit:14}")
+    private int modelCallLimit;
+
+    /** 单个子 Agent 单次运行的工具调用上限（所有工具合计）；超出即终止并上报。 */
+    @Value("${aiops.guardrail.tool-call-limit:40}")
+    private int toolCallLimit;
+
+    /** 整个 Supervisor 编排图的超级步上限（框架默认 100）。 */
+    @Value("${aiops.guardrail.recursion-limit:60}")
+    private int recursionLimit;
+
     /**
      * 执行 AI Ops 告警分析流程
      *
@@ -49,11 +70,19 @@ public class AiOpsService {
      * @throws GraphRunnerException 如果 Agent 执行失败
      */
     public Optional<OverAllState> executeAiOpsAnalysis(ChatModel chatModel, ToolCallback[] toolCallbacks) throws GraphRunnerException {
-        logger.info("开始执行 AI Ops 多 Agent 协作流程");
+        logger.info("开始执行 AI Ops 多 Agent 协作流程（护栏：模型调用 ≤{}，工具调用 ≤{}，编排步数 ≤{}）",
+                modelCallLimit, toolCallLimit, recursionLimit);
+
+        // 每个子 Agent 一个用量观测 Hook：口径与 runLimit（每次运行）一致
+        GuardrailUsageHook plannerUsage = new GuardrailUsageHook("planner_usage");
+        GuardrailUsageHook executorUsage = new GuardrailUsageHook("executor_usage");
 
         // 构建 Planner 和 Executor Agent
-        ReactAgent plannerAgent = buildPlannerAgent(chatModel, toolCallbacks);
-        ReactAgent executorAgent = buildExecutorAgent(chatModel, toolCallbacks);
+        ReactAgent plannerAgent = buildPlannerAgent(chatModel, toolCallbacks, plannerUsage);
+        ReactAgent executorAgent = buildExecutorAgent(chatModel, toolCallbacks, executorUsage);
+
+        // 自己数步数：框架的 recursionLimit 触顶是静默停止，只有计数才能发现被截断
+        GraphStepCounter stepCounter = new GraphStepCounter();
 
         // 构建 Supervisor Agent
         SupervisorAgent supervisorAgent = SupervisorAgent.builder()
@@ -62,12 +91,46 @@ public class AiOpsService {
                 .model(chatModel)
                 .systemPrompt(buildSupervisorSystemPrompt())
                 .subAgents(List.of(plannerAgent, executorAgent))
+                .compileConfig(CompileConfig.builder()
+                        .recursionLimit(recursionLimit)
+                        .withLifecycleListener(stepCounter)
+                        .build())
                 .build();
 
         String taskPrompt = "你是企业级 SRE，接到了自动化告警排查任务。请结合工具调用，执行**规划→执行→再规划**的闭环，并最终按照固定模板输出《告警分析报告》。禁止编造虚假数据，如连续多次查询失败需诚实反馈无法完成的原因。";
 
         logger.info("调用 Supervisor Agent 开始编排...");
-        return supervisorAgent.invoke(taskPrompt);
+
+        Optional<OverAllState> result;
+        try {
+            result = supervisorAgent.invoke(taskPrompt);
+        } catch (ModelCallLimitExceededException e) {
+            logger.warn("AIOps 触发模型调用上限：允许 {} 次，已用 {} 次", e.getRunLimit(), e.getRunCount());
+            throw new IllegalStateException(
+                    "AIOps 已达到模型调用上限（" + e.getRunCount() + "/" + e.getRunLimit()
+                            + "），为避免无限循环已终止。请检查是否有工具持续失败、或提示词导致反复规划。", e);
+        } catch (ToolCallLimitExceededException e) {
+            // 未指定 toolName 时 getToolName() 为 null，表示「所有工具合计」，不能说成「工具 null」
+            String scope = e.getToolName() == null ? "所有工具合计" : "工具 " + e.getToolName();
+            logger.warn("AIOps 触发工具调用上限：{}，允许 {} 次，已用 {} 次", scope, e.getRunLimit(), e.getRunCount());
+            throw new IllegalStateException(
+                    "AIOps 已达到工具调用上限（" + e.getRunCount() + "/" + e.getRunLimit()
+                            + "，" + scope + "），为避免无限循环已终止。请检查是否有工具持续返回错误。", e);
+        } finally {
+            // 无论成功还是触顶，用量都要留下来，供校准限额用
+            logger.info("AIOps 用量：planner 模型 {} 次 / 工具 {} 次；executor 模型 {} 次 / 工具 {} 次（上限 模型 {} / 工具 {}）",
+                    plannerUsage.modelCalls(), plannerUsage.toolCalls(),
+                    executorUsage.modelCalls(), executorUsage.toolCalls(),
+                    modelCallLimit, toolCallLimit);
+        }
+
+        int steps = stepCounter.stepCount();
+        if (steps >= recursionLimit) {
+            logger.warn("AIOps 编排达到步数上限 {} 被强制停止，本次结果可能不完整", recursionLimit);
+        } else {
+            logger.info("AIOps 编排结束，共执行 {} 步（上限 {}）", steps, recursionLimit);
+        }
+        return result;
     }
 
     /**
@@ -97,7 +160,8 @@ public class AiOpsService {
     /**
      * 构建 Planner Agent
      */
-    private ReactAgent buildPlannerAgent(ChatModel chatModel, ToolCallback[] toolCallbacks) {
+    private ReactAgent buildPlannerAgent(ChatModel chatModel, ToolCallback[] toolCallbacks,
+                                         GuardrailUsageHook usageHook) {
         return ReactAgent.builder()
                 .name("planner_agent")
                 .description("负责拆解告警、规划与再规划步骤")
@@ -105,6 +169,7 @@ public class AiOpsService {
                 .systemPrompt(buildPlannerPrompt())
                 .methodTools(buildMethodToolsArray())
                 .tools(toolCallbacks)
+                .hooks(buildGuardrailHooks(usageHook))
                 .outputKey("planner_plan")
                 .build();
     }
@@ -112,7 +177,8 @@ public class AiOpsService {
     /**
      * 构建 Executor Agent
      */
-    private ReactAgent buildExecutorAgent(ChatModel chatModel, ToolCallback[] toolCallbacks) {
+    private ReactAgent buildExecutorAgent(ChatModel chatModel, ToolCallback[] toolCallbacks,
+                                          GuardrailUsageHook usageHook) {
         return ReactAgent.builder()
                 .name("executor_agent")
                 .description("负责执行 Planner 的首个步骤并及时反馈")
@@ -120,8 +186,30 @@ public class AiOpsService {
                 .systemPrompt(buildExecutorPrompt())
                 .methodTools(buildMethodToolsArray())
                 .tools(toolCallbacks)
+                .hooks(buildGuardrailHooks(usageHook))
                 .outputKey("executor_feedback")
                 .build();
+    }
+
+    /**
+     * 子 Agent 的硬护栏：模型调用与工具调用次数上限。
+     *
+     * <p>选 {@code ExitBehavior.ERROR} 而不是 {@code END}：{@code END} 会静默结束，
+     * 前端只看到「未能生成最终报告」；{@code ERROR} 会抛出带计数的异常，
+     * 能明确告诉运维「是哪一步、超了多少次」。护栏的意义是暴露问题，不是掩盖问题。
+     */
+    private Hook[] buildGuardrailHooks(GuardrailUsageHook usageHook) {
+        return new Hook[]{
+                usageHook,
+                ModelCallLimitHook.builder()
+                        .runLimit(modelCallLimit)
+                        .exitBehavior(ModelCallLimitHook.ExitBehavior.ERROR)
+                        .build(),
+                ToolCallLimitHook.builder()
+                        .runLimit(toolCallLimit)   // 不指定 toolName = 合计所有工具
+                        .exitBehavior(ToolCallLimitHook.ExitBehavior.ERROR)
+                        .build()
+        };
     }
 
     /**

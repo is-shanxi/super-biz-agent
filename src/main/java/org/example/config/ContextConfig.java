@@ -1,8 +1,11 @@
 package org.example.config;
 
 import org.example.context.ContextAssembler;
+import org.example.context.ContextBudget;
 import org.example.context.HeuristicTokenEstimator;
+import org.example.context.LongMessageTruncator;
 import org.example.context.TokenEstimator;
+import org.example.context.ToolSchemaCostCalculator;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -26,5 +29,25 @@ public class ContextConfig {
             TokenEstimator tokenEstimator,
             @Value("${context.per-message-overhead:4}") int perMessageOverhead) {
         return new ContextAssembler(tokenEstimator, perMessageOverhead);
+    }
+
+    @Bean
+    public ToolSchemaCostCalculator toolSchemaCostCalculator(TokenEstimator tokenEstimator) {
+        return new ToolSchemaCostCalculator(tokenEstimator);
+    }
+
+    @Bean
+    public LongMessageTruncator longMessageTruncator(
+            TokenEstimator tokenEstimator,
+            @Value("${context.max-single-message-tokens:4000}") int maxSingleMessageTokens) {
+        return new LongMessageTruncator(tokenEstimator, maxSingleMessageTokens);
+    }
+
+    @Bean
+    public ContextBudget contextBudget(
+            @Value("${context.max-input-tokens:8000}") int maxInputTokens,
+            @Value("${context.reserve-output-tokens:2000}") int reserveOutputTokens,
+            @Value("${context.safety-margin-ratio:0.85}") double safetyMarginRatio) {
+        return new ContextBudget(maxInputTokens, reserveOutputTokens, safetyMarginRatio);
     }
 }

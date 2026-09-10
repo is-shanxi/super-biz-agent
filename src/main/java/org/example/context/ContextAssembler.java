@@ -26,9 +26,14 @@ public class ContextAssembler {
         this.perMessageOverhead = perMessageOverhead;
     }
 
-    public List<Message> selectWithinBudget(List<Message> history, int budgetTokens) {
+    /**
+     * 在预算内挑选历史。
+     *
+     * @return 选中结果 + 用量 + 丢弃条数（丢弃 = 更早的、装不下的部分）
+     */
+    public Selection select(List<Message> history, int budgetTokens) {
         if (history == null || history.isEmpty()) {
-            return List.of();
+            return new Selection(List.of(), 0, 0);
         }
 
         // 从末尾往前，每 2 条组成一轮（最新的轮在最前）
@@ -53,7 +58,17 @@ public class ContextAssembler {
                 break;
             }
         }
-        return selected;
+        return new Selection(selected, used, history.size() - selected.size());
+    }
+
+    /**
+     * 装配结果。
+     *
+     * @param messages        选中的消息（按时间正序）
+     * @param usedTokens      这些消息占用的 token（含每条消息的结构开销）
+     * @param droppedMessages 因预算不足被丢弃的条数
+     */
+    public record Selection(List<Message> messages, int usedTokens, int droppedMessages) {
     }
 
     private int turnCost(List<Message> turn) {

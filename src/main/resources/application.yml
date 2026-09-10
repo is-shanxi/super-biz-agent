@@ -37,7 +37,7 @@ spring:
       password: ${REDIS_PASSWORD:}   # 本机 Redis 若设置了 requirepass，请写入 .env 的 REDIS_PASSWORD
   ai:
     dashscope:
-      api-key: ${DASHSCOPE_API_KEY}  # 从环境变量读取
+      api-key: ${DASHSCOPE_API_KEY:}  # 从环境变量读取
       chat:
         options:
           timeout: 180000  # 超时时间180秒（3分钟）
@@ -110,9 +110,11 @@ session:
 
 # 上下文预算配置：决定“模型实际能读到多少历史”
 context:
-  max-input-tokens: 8000       # 单次请求输入总预算（系统提示 + 历史）
+  max-input-tokens: 8000       # 单次请求输入总预算（系统提示 + 工具 schema + 历史）
   reserve-output-tokens: 2000  # 为模型回答预留
   per-message-overhead: 4      # 每条消息的角色/结构开销估算
+  safety-margin-ratio: 0.85    # 安全余量：估算有误差，只用 85% 的可用输入预算，避免触顶
+  max-single-message-tokens: 4000  # 单条消息（含当前提问）的 token 上限，超出保留开头并截断
 
 # 聊天异步任务线程池（有界，防高并发把服务拖垮）
 chat:
@@ -124,3 +126,13 @@ chat:
     core-size: 8          # 核心线程数
     max-size: 32          # 最大线程数
     queue-capacity: 100   # 等待队列容量；超出后拒绝（返回“服务繁忙”）
+
+# AIOps 多 Agent 编排护栏：防止 Planner/Executor 无限循环、工具被反复调用
+# 限额按实测校准（Mock 告警场景连跑 4 次，planner 模型 5~7 次、工具 12~18 次），
+# 取「至少 2 倍实测峰值」留出波动余量，而不是贴着峰值设——护栏是为了挡住失控，不是为了卡正常任务。
+# 场景或工具集变化后，跑一次编排看日志里「AIOps 用量」再重新校准。
+aiops:
+  guardrail:
+    model-call-limit: 14  # 每个子 Agent 单次运行的模型调用上限（实测峰值 7，2 倍）
+    tool-call-limit: 40   # 每个子 Agent 单次运行的工具调用上限，所有工具合计（实测峰值 18，约 2.2 倍）
+    recursion-limit: 60   # 整个 Supervisor 编排图的超级步上限（实测正常 3 步；框架默认 100）

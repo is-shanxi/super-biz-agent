@@ -17,6 +17,9 @@ import static org.junit.jupiter.api.Assertions.*;
  *   turn1 你好(2)+你好呀(3) = 5 + 8  = 13
  *   turn2 abcd(1)+efgh(1)  = 2 + 8  = 10
  *   turn3 小明(2)+是的(2)    = 4 + 8  = 12
+ * 全部选中总成本 = 35
+ *
+ * 除了选中的消息，装配器还要回报用量与丢弃条数，供预算日志排查用。
  */
 class ContextAssemblerTest {
 
@@ -40,41 +43,57 @@ class ContextAssemblerTest {
     @Test
     @DisplayName("预算只够最新一轮时，只保留最新一轮")
     void keepsOnlyLatestTurnWhenTight() {
-        List<Message> selected = assembler.selectWithinBudget(history, 12);
+        ContextAssembler.Selection selection = assembler.select(history, 12);
+        List<Message> selected = selection.messages();
 
         assertEquals(2, selected.size());
         assertEquals("小明", selected.get(0).content());
         assertEquals("是的", selected.get(1).content());
+        assertEquals(12, selection.usedTokens());
+        assertEquals(4, selection.droppedMessages());
     }
 
     @Test
     @DisplayName("预算够两轮时，保留最近两轮且按时间正序")
     void keepsRecentTwoTurnsInOrder() {
-        List<Message> selected = assembler.selectWithinBudget(history, 22);
+        ContextAssembler.Selection selection = assembler.select(history, 22);
+        List<Message> selected = selection.messages();
 
         assertEquals(4, selected.size());
         assertEquals("abcd", selected.get(0).content(), "最早保留的应是第二轮的提问");
         assertEquals("是的", selected.get(3).content(), "最新一轮应在最后");
+        assertEquals(22, selection.usedTokens());
+        assertEquals(2, selection.droppedMessages());
     }
 
     @Test
-    @DisplayName("预算充足时保留全部历史")
+    @DisplayName("预算充足时保留全部历史，没有丢弃")
     void keepsAllWhenBudgetPlenty() {
-        assertEquals(6, assembler.selectWithinBudget(history, 1000).size());
+        ContextAssembler.Selection selection = assembler.select(history, 1000);
+
+        assertEquals(6, selection.messages().size());
+        assertEquals(35, selection.usedTokens());
+        assertEquals(0, selection.droppedMessages());
     }
 
     @Test
     @DisplayName("预算再小也保留最新一轮，避免模型完全没有上下文")
     void alwaysKeepsLatestTurn() {
-        List<Message> selected = assembler.selectWithinBudget(history, 1);
+        ContextAssembler.Selection selection = assembler.select(history, 1);
 
-        assertEquals(2, selected.size());
-        assertEquals("小明", selected.get(0).content());
+        assertEquals(2, selection.messages().size());
+        assertEquals("小明", selection.messages().get(0).content());
+        assertEquals(12, selection.usedTokens());
+        assertEquals(4, selection.droppedMessages());
     }
 
     @Test
-    @DisplayName("空历史返回空")
+    @DisplayName("空历史返回空结果")
     void emptyHistoryReturnsEmpty() {
-        assertTrue(assembler.selectWithinBudget(List.of(), 100).isEmpty());
+        ContextAssembler.Selection selection = assembler.select(List.of(), 100);
+
+        assertTrue(selection.messages().isEmpty());
+        assertEquals(0, selection.usedTokens());
+        assertEquals(0, selection.droppedMessages());
     }
 }

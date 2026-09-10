@@ -2,9 +2,6 @@ package org.example.service;
 
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
 import org.springframework.ai.chat.model.ChatModel;
-import org.springframework.ai.openai.OpenAiChatModel;
-import org.springframework.ai.openai.OpenAiChatOptions;
-import org.springframework.ai.openai.api.OpenAiApi;
 import com.alibaba.cloud.ai.graph.exception.GraphRunnerException;
 import org.example.agent.tool.DateTimeTools;
 import org.example.agent.tool.InternalDocsTools;
@@ -12,16 +9,20 @@ import org.example.agent.tool.QueryLogsTools;
 import org.example.agent.tool.QueryMetricsTools;
 import org.example.context.ChatMessageMapper;
 import org.example.context.ContextAssembler;
+import org.example.context.ContextBudget;
+import org.example.context.LongMessageTruncator;
 import org.example.context.TokenEstimator;
+import org.example.context.ToolSchemaCostCalculator;
 import org.example.session.Message;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.support.ToolCallbacks;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -48,19 +49,9 @@ public class ChatService {
     @Autowired
     private ToolCallbackProvider tools;
 
-    @Value("${spring.ai.dashscope.api-key}")
-    private String dashScopeApiKey;
-
-    /** DashScope 的 OpenAI 兼容端点（不含 /v1，SDK 会自动追加 /v1/chat/completions）。 */
-    @Value("${chat.compatible.base-url:https://dashscope.aliyuncs.com/compatible-mode}")
-    private String compatibleBaseUrl;
-
-    /**
-     * 对话模型名称。优先读 chat.model；未配置时回退到 rag.model，再回退 qwen-plus。
-     * 这样切换模型只需改配置，无需改代码。
-     */
-    @Value("${chat.model:${rag.model:qwen-plus}}")
-    private String chatModelName;
+    /** 模型构造的接缝：生产用 DashScope 兼容实现，测试可注入桩。 */
+    @Autowired
+    private ChatModelFactory chatModelFactory;
 
     @Autowired
     private ContextAssembler contextAssembler;
@@ -68,34 +59,24 @@ public class ChatService {
     @Autowired
     private TokenEstimator tokenEstimator;
 
-    /** 单次请求输入总预算（含系统提示 + 历史）。 */
-    @Value("${context.max-input-tokens:8000}")
-    private int maxInputTokens;
+    @Autowired
+    private ToolSchemaCostCalculator toolSchemaCostCalculator;
 
-    /** 为模型回答预留的 token。 */
-    @Value("${context.reserve-output-tokens:2000}")
-    private int reserveOutputTokens;
+    @Autowired
+    private ContextBudget contextBudget;
+
+    @Autowired
+    private LongMessageTruncator longMessageTruncator;
 
     /**
-     * 创建 ChatModel（经 DashScope 的 OpenAI 兼容接口调用，模型见 chat.model）。
+     * 创建 ChatModel，具体由 {@link ChatModelFactory} 决定（生产为 DashScope 兼容实现）。
+     *
      * @param temperature 控制随机性 (0.0-1.0)
-     * @param maxToken 最大输出长度
-     * @param topP 核采样参数
+     * @param maxToken    最大输出长度
+     * @param topP        核采样参数
      */
     public ChatModel createChatModel(double temperature, int maxToken, double topP) {
-        OpenAiApi openAiApi = OpenAiApi.builder()
-                .baseUrl(compatibleBaseUrl)
-                .apiKey(dashScopeApiKey)
-                .build();
-        return OpenAiChatModel.builder()
-                .openAiApi(openAiApi)
-                .defaultOptions(OpenAiChatOptions.builder()
-                        .model(chatModelName)
-                        .temperature(temperature)
-                        .maxTokens(maxToken)
-                        .topP(topP)
-                        .build())
-                .build();
+        return chatModelFactory.create(temperature, maxToken, topP);
     }
 
     /**
@@ -106,33 +87,61 @@ public class ChatService {
     }
 
     /**
-     * 构建系统提示词（只有指令，不再拼接历史）。
+     * 准备本次请求要发给模型的一切：系统提示词 + 多轮消息。
      *
-     * <p>历史已改为按标准多轮消息传给模型（见 {@link #buildConversation}），
-     * 所以系统提示词里不再出现“--- 对话历史 ---”这类转述文本。
-     */
-    public String buildSystemPrompt() {
-        return buildInstructions();
-    }
-
-    /**
-     * 构建本次请求要发给模型的完整消息列表：预算内选中的历史 + 当前提问。
+     * <p>处理顺序：截断超长单条消息 → 按预算挑历史 → 组装消息。
+     * 预算由 {@link ContextBudget} 计算：总输入额度扣掉输出预留、安全余量、
+     * 系统指令、当前提问与工具 schema 之后，剩下的才给历史。
      *
-     * <p>预算 = max-input-tokens - reserve-output-tokens - 系统指令自身占用；
-     * 在这个预算内，从最近的对话往前尽量多放（见 {@link ContextAssembler}）。
+     * <p>历史若因预算不足被丢弃，会在系统提示词里补一句说明，
+     * 免得模型面对不完整的上下文硬答“你没告诉过我”。
      *
      * @param history  会话的全部历史消息（按时间从旧到新）
      * @param question 用户本次提问
-     * @return 按时间顺序排列的消息列表，最后一条是当前提问
      */
-    public List<org.springframework.ai.chat.messages.Message> buildConversation(
-            List<Message> history, String question) {
-        int historyBudget = Math.max(0,
-                maxInputTokens - reserveOutputTokens - tokenEstimator.estimate(buildInstructions()));
-        List<Message> selected = contextAssembler.selectWithinBudget(history, historyBudget);
-        logger.info("上下文预算：候选 {} 条历史，按 {} token 预算选中 {} 条",
-                history.size(), historyBudget, selected.size());
-        return ChatMessageMapper.toMessages(selected, question);
+    public PreparedConversation prepareConversation(List<Message> history, String question) {
+        String trimmedQuestion = longMessageTruncator.truncate(question);
+        int truncatedCount = trimmedQuestion.length() == question.length() ? 0 : 1;
+        List<Message> trimmedHistory = new ArrayList<>(history.size());
+        for (Message message : history) {
+            String content = longMessageTruncator.truncate(message.content());
+            if (content.length() != message.content().length()) {
+                truncatedCount++;
+            }
+            trimmedHistory.add(new Message(message.role(), content));
+        }
+
+        int instructionsTokens = tokenEstimator.estimate(buildInstructions());
+        int questionTokens = tokenEstimator.estimate(trimmedQuestion);
+        int toolSchemaTokens = toolSchemaCostCalculator.totalCost(resolveToolCallbacks());
+        // 当前提问也是本次输入，必须占预算，否则长提问一样能击穿
+        int historyBudget = contextBudget.historyBudget(
+                instructionsTokens + questionTokens, toolSchemaTokens);
+
+        ContextAssembler.Selection selection = contextAssembler.select(trimmedHistory, historyBudget);
+        logger.info("上下文预算：指令 {} + 提问 {} + 工具 schema {} token，历史预算 {} token；"
+                        + "候选 {} 条，选中 {} 条（用完 {}/{} token），丢弃最早 {} 条，截断 {} 条超长消息",
+                instructionsTokens, questionTokens, toolSchemaTokens, historyBudget,
+                trimmedHistory.size(), selection.messages().size(),
+                selection.usedTokens(), historyBudget, selection.droppedMessages(), truncatedCount);
+
+        String systemPrompt = buildInstructions();
+        if (selection.droppedMessages() > 0) {
+            systemPrompt += "更早的对话内容因长度限制已省略；若用户问及更早的内容，请如实说明你已看不到。\n\n";
+        }
+
+        return new PreparedConversation(systemPrompt,
+                ChatMessageMapper.toMessages(selection.messages(), trimmedQuestion));
+    }
+
+    /**
+     * 本次请求的完整输入。
+     *
+     * @param systemPrompt 系统提示词
+     * @param messages     多轮消息（预算内选中的历史 + 当前提问）
+     */
+    public record PreparedConversation(String systemPrompt,
+                                       List<org.springframework.ai.chat.messages.Message> messages) {
     }
 
     /** 系统指令（不含历史），用于构建提示词并计入预算。 */
@@ -177,6 +186,20 @@ public class ChatService {
     }
 
     /**
+     * 解析本次请求会注册的全部工具：方法工具（{@code @Tool} 注解）+ MCP 工具。
+     *
+     * <p>工具的“注册”和“计入预算”共用这一份列表，避免将来加了工具、预算却没跟上。
+     *
+     * @return 全部工具回调
+     */
+    public ToolCallback[] resolveToolCallbacks() {
+        List<ToolCallback> all = new ArrayList<>();
+        all.addAll(List.of(ToolCallbacks.from(buildMethodToolsArray())));
+        all.addAll(List.of(getToolCallbacks()));
+        return all.toArray(new ToolCallback[0]);
+    }
+
+    /**
      * 创建 ReactAgent
      * @param chatModel 聊天模型
      * @param systemPrompt 系统提示词
@@ -187,8 +210,8 @@ public class ChatService {
                 .name("intelligent_assistant")
                 .model(chatModel)
                 .systemPrompt(systemPrompt)
-                .methodTools(buildMethodToolsArray())
-                .tools(getToolCallbacks())
+                // 与预算计数用同一份工具列表
+                .tools(resolveToolCallbacks())
                 .build();
     }
 
