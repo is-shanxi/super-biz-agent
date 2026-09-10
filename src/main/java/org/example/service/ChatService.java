@@ -1,14 +1,16 @@
 package org.example.service;
 
-import com.alibaba.cloud.ai.dashscope.api.DashScopeApi;
-import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatModel;
-import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.openai.OpenAiChatModel;
+import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.ai.openai.api.OpenAiApi;
 import com.alibaba.cloud.ai.graph.exception.GraphRunnerException;
 import org.example.agent.tool.DateTimeTools;
 import org.example.agent.tool.InternalDocsTools;
 import org.example.agent.tool.QueryLogsTools;
 import org.example.agent.tool.QueryMetricsTools;
+import org.example.session.Message;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.tool.ToolCallback;
@@ -18,7 +20,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
-import java.util.Map;
 
 /**
  * 聊天服务
@@ -47,29 +48,35 @@ public class ChatService {
     @Value("${spring.ai.dashscope.api-key}")
     private String dashScopeApiKey;
 
-    /**
-     * 创建 DashScope API 实例
-     */
-    public DashScopeApi createDashScopeApi() {
-        return DashScopeApi.builder()
-                .apiKey(dashScopeApiKey)
-                .build();
-    }
+    /** DashScope 的 OpenAI 兼容端点（不含 /v1，SDK 会自动追加 /v1/chat/completions）。 */
+    @Value("${chat.compatible.base-url:https://dashscope.aliyuncs.com/compatible-mode}")
+    private String compatibleBaseUrl;
 
     /**
-     * 创建 ChatModel
+     * 对话模型名称。优先读 chat.model；未配置时回退到 rag.model，再回退 qwen-plus。
+     * 这样切换模型只需改配置，无需改代码。
+     */
+    @Value("${chat.model:${rag.model:qwen-plus}}")
+    private String chatModelName;
+
+    /**
+     * 创建 ChatModel（经 DashScope 的 OpenAI 兼容接口调用，模型见 chat.model）。
      * @param temperature 控制随机性 (0.0-1.0)
      * @param maxToken 最大输出长度
      * @param topP 核采样参数
      */
-    public DashScopeChatModel createChatModel(DashScopeApi dashScopeApi, double temperature, int maxToken, double topP) {
-        return DashScopeChatModel.builder()
-                .dashScopeApi(dashScopeApi)
-                .defaultOptions(DashScopeChatOptions.builder()
-                        .withModel(DashScopeChatModel.DEFAULT_MODEL_NAME)
-                        .withTemperature(temperature)
-                        .withMaxToken(maxToken)
-                        .withTopP(topP)
+    public ChatModel createChatModel(double temperature, int maxToken, double topP) {
+        OpenAiApi openAiApi = OpenAiApi.builder()
+                .baseUrl(compatibleBaseUrl)
+                .apiKey(dashScopeApiKey)
+                .build();
+        return OpenAiChatModel.builder()
+                .openAiApi(openAiApi)
+                .defaultOptions(OpenAiChatOptions.builder()
+                        .model(chatModelName)
+                        .temperature(temperature)
+                        .maxTokens(maxToken)
+                        .topP(topP)
                         .build())
                 .build();
     }
@@ -77,16 +84,16 @@ public class ChatService {
     /**
      * 创建标准对话 ChatModel（默认参数）
      */
-    public DashScopeChatModel createStandardChatModel(DashScopeApi dashScopeApi) {
-        return createChatModel(dashScopeApi, 0.7, 2000, 0.9);
+    public ChatModel createStandardChatModel() {
+        return createChatModel(0.7, 2000, 0.9);
     }
 
     /**
      * 构建系统提示词（包含历史消息）
-     * @param history 历史消息列表
+     * @param history 历史消息列表（滑动窗口内的最近若干轮）
      * @return 完整的系统提示词
      */
-    public String buildSystemPrompt(List<Map<String, String>> history) {
+    public String buildSystemPrompt(List<Message> history) {
         StringBuilder systemPromptBuilder = new StringBuilder();
         
         // 基础系统提示
@@ -99,13 +106,11 @@ public class ChatService {
         // 添加历史消息
         if (!history.isEmpty()) {
             systemPromptBuilder.append("--- 对话历史 ---\n");
-            for (Map<String, String> msg : history) {
-                String role = msg.get("role");
-                String content = msg.get("content");
-                if ("user".equals(role)) {
-                    systemPromptBuilder.append("用户: ").append(content).append("\n");
-                } else if ("assistant".equals(role)) {
-                    systemPromptBuilder.append("助手: ").append(content).append("\n");
+            for (Message msg : history) {
+                if (msg.role() == Message.Role.USER) {
+                    systemPromptBuilder.append("用户: ").append(msg.content()).append("\n");
+                } else if (msg.role() == Message.Role.ASSISTANT) {
+                    systemPromptBuilder.append("助手: ").append(msg.content()).append("\n");
                 }
             }
             systemPromptBuilder.append("--- 对话历史结束 ---\n\n");
@@ -154,7 +159,7 @@ public class ChatService {
      * @param systemPrompt 系统提示词
      * @return 配置好的 ReactAgent
      */
-    public ReactAgent createReactAgent(DashScopeChatModel chatModel, String systemPrompt) {
+    public ReactAgent createReactAgent(ChatModel chatModel, String systemPrompt) {
         return ReactAgent.builder()
                 .name("intelligent_assistant")
                 .model(chatModel)
