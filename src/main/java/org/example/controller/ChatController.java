@@ -94,14 +94,18 @@ public class ChatController {
 
                 logger.info("开始 ReactAgent 对话（支持自动工具调用）");
 
-                // 构建系统提示词（包含历史消息）
-                String systemPrompt = chatService.buildSystemPrompt(history);
+                // 构建系统提示词（只有指令，历史改为多轮消息下发）
+                String systemPrompt = chatService.buildSystemPrompt();
 
                 // 创建 ReactAgent
                 ReactAgent agent = chatService.createReactAgent(chatModel, systemPrompt);
 
+                // 构建多轮消息（预算内选中的历史 + 当前提问）
+                List<org.springframework.ai.chat.messages.Message> messages =
+                        chatService.buildConversation(history, request.getQuestion());
+
                 // 执行对话
-                String fullAnswer = chatService.executeChat(agent, request.getQuestion());
+                String fullAnswer = chatService.executeChat(agent, messages);
 
                 // 更新会话历史并保存
                 sessionStore.appendTurn(session, request.getQuestion(), fullAnswer);
@@ -201,8 +205,8 @@ public class ChatController {
 
                 logger.info("开始 ReactAgent 流式对话（支持自动工具调用）");
                 
-                // 构建系统提示词（包含历史消息）
-                String systemPrompt = chatService.buildSystemPrompt(history);
+                // 构建系统提示词（只有指令，历史改为多轮消息下发）
+                String systemPrompt = chatService.buildSystemPrompt();
                 
                 // 创建 ReactAgent
                 ReactAgent agent = chatService.createReactAgent(chatModel, systemPrompt);
@@ -210,8 +214,9 @@ public class ChatController {
                 // 用于累积完整答案
                 StringBuilder fullAnswerBuilder = new StringBuilder();
                 
-                // 使用 agent.stream() 进行流式对话
-                Flux<NodeOutput> stream = agent.stream(request.getQuestion());
+                // 使用 agent.stream() 进行流式对话（多轮消息：历史 + 当前提问）
+                Flux<NodeOutput> stream = agent.stream(
+                        chatService.buildConversation(history, request.getQuestion()));
                 
                 stream.doFinally(signal -> sessionExecutionGuard.release(session.id()))
                         .subscribe(

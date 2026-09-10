@@ -106,7 +106,13 @@ session:
     ttl-minutes: 30      # 缓存条目过期时间
   idle-ttl-minutes: 30   # 空闲多久没访问就自动过期清理
   max-sessions: 10000    # 内存中最多保留的会话数（超出按 LRU 淘汰最久未访问的）
-  max-turns: 6           # 每个会话最多保留最近多少轮对话（1 轮 = 用户问 + 助手答）
+  max-turns: 50          # 会话“保留”上限（存储/内存的安全上限）；真正喂给模型多少由 context 预算决定
+
+# 上下文预算配置：决定“模型实际能读到多少历史”
+context:
+  max-input-tokens: 8000       # 单次请求输入总预算（系统提示 + 历史）
+  reserve-output-tokens: 2000  # 为模型回答预留
+  per-message-overhead: 4      # 每条消息的角色/结构开销估算
 
 # 聊天异步任务线程池（有界，防高并发把服务拖垮）
 chat:

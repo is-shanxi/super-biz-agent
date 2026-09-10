@@ -10,6 +10,9 @@ import org.example.agent.tool.DateTimeTools;
 import org.example.agent.tool.InternalDocsTools;
 import org.example.agent.tool.QueryLogsTools;
 import org.example.agent.tool.QueryMetricsTools;
+import org.example.context.ChatMessageMapper;
+import org.example.context.ContextAssembler;
+import org.example.context.TokenEstimator;
 import org.example.session.Message;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,6 +62,20 @@ public class ChatService {
     @Value("${chat.model:${rag.model:qwen-plus}}")
     private String chatModelName;
 
+    @Autowired
+    private ContextAssembler contextAssembler;
+
+    @Autowired
+    private TokenEstimator tokenEstimator;
+
+    /** 单次请求输入总预算（含系统提示 + 历史）。 */
+    @Value("${context.max-input-tokens:8000}")
+    private int maxInputTokens;
+
+    /** 为模型回答预留的 token。 */
+    @Value("${context.reserve-output-tokens:2000}")
+    private int reserveOutputTokens;
+
     /**
      * 创建 ChatModel（经 DashScope 的 OpenAI 兼容接口调用，模型见 chat.model）。
      * @param temperature 控制随机性 (0.0-1.0)
@@ -89,36 +106,42 @@ public class ChatService {
     }
 
     /**
-     * 构建系统提示词（包含历史消息）
-     * @param history 历史消息列表（滑动窗口内的最近若干轮）
-     * @return 完整的系统提示词
+     * 构建系统提示词（只有指令，不再拼接历史）。
+     *
+     * <p>历史已改为按标准多轮消息传给模型（见 {@link #buildConversation}），
+     * 所以系统提示词里不再出现“--- 对话历史 ---”这类转述文本。
      */
-    public String buildSystemPrompt(List<Message> history) {
-        StringBuilder systemPromptBuilder = new StringBuilder();
-        
-        // 基础系统提示
-        systemPromptBuilder.append("你是一个专业的智能助手，可以获取当前时间、查询天气信息、搜索内部文档知识库，以及查询 Prometheus 告警信息。\n");
-        systemPromptBuilder.append("当用户询问时间相关问题时，使用 getCurrentDateTime 工具。\n");
-        systemPromptBuilder.append("当用户需要查询公司内部文档、流程、最佳实践或技术指南时，使用 queryInternalDocs 工具。\n");
-        systemPromptBuilder.append("当用户需要查询 Prometheus 告警、监控指标或系统告警状态时，使用 queryPrometheusAlerts 工具。\n");
-        systemPromptBuilder.append("当用户需要查询腾讯云日志时，请调用腾讯云mcp服务查询,默认查询地域ap-guangzhou,查询时间范围为近一个月。\n\n");
-        
-        // 添加历史消息
-        if (!history.isEmpty()) {
-            systemPromptBuilder.append("--- 对话历史 ---\n");
-            for (Message msg : history) {
-                if (msg.role() == Message.Role.USER) {
-                    systemPromptBuilder.append("用户: ").append(msg.content()).append("\n");
-                } else if (msg.role() == Message.Role.ASSISTANT) {
-                    systemPromptBuilder.append("助手: ").append(msg.content()).append("\n");
-                }
-            }
-            systemPromptBuilder.append("--- 对话历史结束 ---\n\n");
-        }
-        
-        systemPromptBuilder.append("请基于以上对话历史，回答用户的新问题。");
-        
-        return systemPromptBuilder.toString();
+    public String buildSystemPrompt() {
+        return buildInstructions();
+    }
+
+    /**
+     * 构建本次请求要发给模型的完整消息列表：预算内选中的历史 + 当前提问。
+     *
+     * <p>预算 = max-input-tokens - reserve-output-tokens - 系统指令自身占用；
+     * 在这个预算内，从最近的对话往前尽量多放（见 {@link ContextAssembler}）。
+     *
+     * @param history  会话的全部历史消息（按时间从旧到新）
+     * @param question 用户本次提问
+     * @return 按时间顺序排列的消息列表，最后一条是当前提问
+     */
+    public List<org.springframework.ai.chat.messages.Message> buildConversation(
+            List<Message> history, String question) {
+        int historyBudget = Math.max(0,
+                maxInputTokens - reserveOutputTokens - tokenEstimator.estimate(buildInstructions()));
+        List<Message> selected = contextAssembler.selectWithinBudget(history, historyBudget);
+        logger.info("上下文预算：候选 {} 条历史，按 {} token 预算选中 {} 条",
+                history.size(), historyBudget, selected.size());
+        return ChatMessageMapper.toMessages(selected, question);
+    }
+
+    /** 系统指令（不含历史），用于构建提示词并计入预算。 */
+    private String buildInstructions() {
+        return "你是一个专业的智能助手，可以获取当前时间、查询天气信息、搜索内部文档知识库，以及查询 Prometheus 告警信息。\n"
+                + "当用户询问时间相关问题时，使用 getCurrentDateTime 工具。\n"
+                + "当用户需要查询公司内部文档、流程、最佳实践或技术指南时，使用 queryInternalDocs 工具。\n"
+                + "当用户需要查询 Prometheus 告警、监控指标或系统告警状态时，使用 queryPrometheusAlerts 工具。\n"
+                + "当用户需要查询腾讯云日志时，请调用腾讯云mcp服务查询,默认查询地域ap-guangzhou,查询时间范围为近一个月。\n\n";
     }
 
     /**
@@ -172,12 +195,13 @@ public class ChatService {
     /**
      * 执行 ReactAgent 对话（非流式）
      * @param agent ReactAgent 实例
-     * @param question 用户问题
+     * @param messages 多轮消息（历史 + 当前提问）
      * @return AI 回复
      */
-    public String executeChat(ReactAgent agent, String question) throws GraphRunnerException {
-        logger.info("执行 ReactAgent.call() - 自动处理工具调用");
-        var response = agent.call(question);
+    public String executeChat(ReactAgent agent, List<org.springframework.ai.chat.messages.Message> messages)
+            throws GraphRunnerException {
+        logger.info("执行 ReactAgent.call() - 自动处理工具调用，消息数: {}", messages.size());
+        var response = agent.call(messages);
         String answer = response.getText();
         logger.info("ReactAgent 对话完成，答案长度: {}", answer.length());
         return answer;
